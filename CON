@@ -1,0 +1,246 @@
+        self._populate_available_for(day, period_code, absent)
+
+    def _on_find_row_selected(self, _evt=None) -> None:
+        sel = self.tree_find.selection()
+        if not sel:
+            self.btn_assign.configure(state="disabled")
+            return
+        item = self.tree_find.item(sel[0])
+        tags = set(item.get("tags", []))
+        if "sep" in tags:
+            # prevent selecting separator rows
+            self.tree_find.selection_remove(sel[0])
+            self.btn_assign.configure(state="disabled")
+        else:
+            self.btn_assign.configure(state="normal")
+        # no-op for schedule; schedule is driven by absent teacher selection
+
+    def _clear_selected_teacher_schedule(self) -> None:
+        try:
+            for i in self.tree_teacher_sched.get_children():
+                self.tree_teacher_sched.delete(i)
+        except Exception:
+            pass
+
+    def _refresh_absent_teacher_schedule(self) -> None:
+        # Show full-day schedule for the selected absent teacher
+        self._clear_selected_teacher_schedule()
+        day = self.var_day.get().strip()
+        teacher = self.var_absent.get().strip()
+        if not day or not teacher:
+            return
+        periods = self.app_state.periods
+        sched_map = self.app_state.schedules.get("teachers", {}).get(teacher, {})
+        arr = sched_map.get(day, [])
+        for i, p in enumerate(periods):
+            cls = arr[i] if i < len(arr) else ""
+            self.tree_teacher_sched.insert("", "end", values=(p["code"], p["time"], cls or ""))
+
+    def _on_schedule_row_selected(self, _evt=None) -> None:
+        # Populate available teachers for the selected class period
+        day = self.var_day.get().strip()
+        self._populate_available_for(day, period_code, absent)
+
+    def _populate_available_for(self, day: str, period_code: str, absent: str) -> None:
+        try:
+            rows = available_teachers(
+                self.app_state.schedules,
+                self.app_state.period_index_map,
+                day,
+                period_code,
+                absent,
+                self.app_state.conn,
+            )
+        except Exception as e:
+            show_toast(self, f"Error: {e}")
+            return
+        self._clear_find_results()
+        # Remember selected period for assignment
+        self._selected_period_code = period_code
+        # Determine the class being covered (from absent teacher)
+        class_code = resolve_class_for(
+            self.app_state.schedules,
+            self.app_state.period_index_map,
+            absent,
+            day,
+            period_code,
+        ) or ""
+
+        # Optionally group and sort: teachers who teach this class come first, add a separator line
+        if class_code:
+            fits_list = []
+            not_fits_list = []
+            for r in rows:
+                fits = teacher_teaches_class(self.app_state.schedules, r["teacher"], class_code, self.app_state.days)
+                (fits_list if fits else not_fits_list).append(r)
+            # Within each group, keep the same tie-breakers
+            def sort_key(x):
+                return (x["chosen_yesterday"], x["prior_count"], x["teacher"]) 
+            fits_list.sort(key=sort_key)
+            not_fits_list.sort(key=sort_key)
+
+            ordered_groups = [fits_list, not_fits_list]
+    def _populate_available_for(self, day: str, period_code: str, absent: str) -> None:
+        try:
+            rows = available_teachers(
+                self.app_state.schedules,
+                self.app_state.period_index_map,
+                day,
+                period_code,
+                absent,
+                self.app_state.conn,
+            )
+        except Exception as e:
+            show_toast(self, f"Error: {e}")
+            return
+        self._clear_find_results()
+        # Remember selected period for assignment
+        self._selected_period_code = period_code
+        # Determine the class being covered (from absent teacher)
+        class_code = resolve_class_for(
+            self.app_state.schedules,
+            self.app_state.period_index_map,
+            absent,
+            day,
+            period_code,
+        ) or ""
+
+        # Optionally group and sort: teachers who teach this class come first, add a separator line
+        if class_code:
+            fits_list = []
+            not_fits_list = []
+            for r in rows:
+                fits = teacher_teaches_class(self.app_state.schedules, r["teacher"], class_code, self.app_state.days)
+                (fits_list if fits else not_fits_list).append(r)
+            # Within each group, keep the same tie-breakers
+            def sort_key(x):
+                return (x["chosen_yesterday"], x["prior_count"], x["teacher"]) 
+            fits_list.sort(key=sort_key)
+            not_fits_list.sort(key=sort_key)
+
+            ordered_groups = [fits_list, not_fits_list]
+        else:
+            ordered_groups = [rows]
+            ordered_groups = [fits_list, not_fits_list]
+        else:
+            ordered_groups = [rows]
+
+        first_group_emitted = False
+        total_periods = len(self.app_state.periods)
+        for group in ordered_groups:
+            if not group:
+                continue
+            if first_group_emitted and class_code:
+                # Insert a visual separator row
+                self.tree_find.insert("", "end", values=("", "", f"— other teachers —"), tags=("sep",))
+            for r in group:
+                indicators = []
+                if r["chosen_yesterday"]:
+                    indicators.append("chosen yesterday")
+                indicators.append(f"chosen previously: {r['prior_count']}")
+                if class_code:
+                    fits = teacher_teaches_class(self.app_state.schedules, r["teacher"], class_code, self.app_state.days)
+                    indicators.append((f"teaches {class_code}" if fits else f"not teaching {class_code}"))
+                # Add load for the selected day
+                busy = periods_count_for_day(self.app_state.schedules, r["teacher"], day)
+                indicators.append(f"load today: {busy}/{total_periods}")
+                self.tree_find.insert("", "end", values=(r["teacher"], "FREE", ", ".join(indicators)))
+            first_group_emitted = True
+
+    def _on_assign(self) -> None:
+        sel = self.tree_find.selection()
+        if not sel:
+            return
+        item = self.tree_find.item(sel[0])
+        assigned_teacher = item["values"][0]
+        day = self.var_day.get().strip()
+        period_code = getattr(self, "_selected_period_code", None)
+        if not period_code:
+            show_toast(self, "Select a class period from the schedule")
+            return
+        period_time = next((p["time"] for p in self.app_state.periods if p["code"] == period_code), "")
+        absent = self.var_absent.get().strip()
+        notes = self.var_notes.get().strip()
+        today_str = date.today().isoformat()
+            ordered_groups = [rows]
+
+        first_group_emitted = False
+        total_periods = len(self.app_state.periods)
+        for group in ordered_groups:
+            if not group:
+                continue
+            if first_group_emitted and class_code:
+                # Insert a visual separator row
+                self.tree_find.insert("", "end", values=("", "", f"— other teachers —"), tags=("sep",))
+            for r in group:
+                indicators = []
+                if r["chosen_yesterday"]:
+                    indicators.append("chosen yesterday")
+                indicators.append(f"chosen previously: {r['prior_count']}")
+                if class_code:
+                    fits = teacher_teaches_class(self.app_state.schedules, r["teacher"], class_code, self.app_state.days)
+                    indicators.append((f"teaches {class_code}" if fits else f"not teaching {class_code}"))
+                # Add load for the selected day
+                busy = periods_count_for_day(self.app_state.schedules, r["teacher"], day)
+                indicators.append(f"load today: {busy}/{total_periods}")
+                self.tree_find.insert("", "end", values=(r["teacher"], "FREE", ", ".join(indicators)))
+            first_group_emitted = True
+
+    def _on_assign(self) -> None:
+        sel = self.tree_find.selection()
+        if not sel:
+            return
+        item = self.tree_find.item(sel[0])
+        assigned_teacher = item["values"][0]
+        day = self.var_day.get().strip()
+        period_code = getattr(self, "_selected_period_code", None)
+        if not period_code:
+            show_toast(self, "Select a class period from the schedule")
+            return
+        period_time = next((p["time"] for p in self.app_state.periods if p["code"] == period_code), "")
+        absent = self.var_absent.get().strip()
+        notes = self.var_notes.get().strip()
+        today_str = date.today().isoformat()
+
+        # Optional warning if repeatedly chosen
+        for group in ordered_groups:
+            if not group:
+                continue
+            if first_group_emitted and class_code:
+                # Insert a visual separator row
+                self.tree_find.insert("", "end", values=("", "", f"— other teachers —"), tags=("sep",))
+            for r in group:
+                indicators = []
+                if r["chosen_yesterday"]:
+                    indicators.append("chosen yesterday")
+                indicators.append(f"chosen previously: {r['prior_count']}")
+                if class_code:
+                    fits = teacher_teaches_class(self.app_state.schedules, r["teacher"], class_code, self.app_state.days)
+                    indicators.append((f"teaches {class_code}" if fits else f"not teaching {class_code}"))
+                # Add load for the selected day
+                busy = periods_count_for_day(self.app_state.schedules, r["teacher"], day)
+                indicators.append(f"load today: {busy}/{total_periods}")
+                self.tree_find.insert("", "end", values=(r["teacher"], "FREE", ", ".join(indicators)))
+            first_group_emitted = True
+
+    def _on_assign(self) -> None:
+        sel = self.tree_find.selection()
+        if not sel:
+            return
+        item = self.tree_find.item(sel[0])
+        assigned_teacher = item["values"][0]
+        day = self.var_day.get().strip()
+        period_code = getattr(self, "_selected_period_code", None)
+        if not period_code:
+            show_toast(self, "Select a class period from the schedule")
+            return
+        period_time = next((p["time"] for p in self.app_state.periods if p["code"] == period_code), "")
+        absent = self.var_absent.get().strip()
+        notes = self.var_notes.get().strip()
+        today_str = date.today().isoformat()
+
+        # Optional warning if repeatedly chosen
+        if self.app_state.warn_repeats:
+            cnt = recent_assignment_count(self.app_state.conn, assigned_teacher, 5)
+            if cnt >= self.app_state.warn_threshold:
+                ok = show_confirm(
